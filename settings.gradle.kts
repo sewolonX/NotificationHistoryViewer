@@ -1,6 +1,14 @@
 pluginManagement {
     repositories {
-        google {
+        mavenLocal {
+            content {
+                includeGroup("com.android.tools.lint")
+                includeGroup("com.android.tools.external.com-intellij")
+                includeGroup("com.android.tools.external.org-jetbrains")
+                includeGroup("com.android.tools")
+            }
+        }
+        maven("https://maven.aliyun.com/repository/google") {
             content {
                 includeGroupByRegex("com\\.android.*")
                 includeGroupByRegex("com\\.google.*")
@@ -17,7 +25,21 @@ plugins {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        google()
+        mavenLocal {
+            content {
+                includeGroup("com.android.tools.lint")
+                includeGroup("com.android.tools.external.com-intellij")
+                includeGroup("com.android.tools.external.org-jetbrains")
+                includeGroup("com.android.tools")
+            }
+        }
+        maven("https://maven.aliyun.com/repository/google") {
+            content {
+                includeGroupByRegex("com\\.android.*")
+                includeGroupByRegex("com\\.google.*")
+                includeGroupByRegex("androidx.*")
+            }
+        }
         mavenCentral()
     }
 }

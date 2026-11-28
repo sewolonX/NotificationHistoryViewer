@@ -1,0 +1,2 @@
+# Error Prone's annotation metadata refers to this compile-time-only JDK type.
+-dontwarn javax.lang.model.element.Modifier

@@ -9,7 +9,9 @@ plugins {
 android {
     namespace = "app.sewolon.notificationhistoryviewer"
     compileSdk {
-        version = release(37)
+        version = release(37) {
+            minorApiLevel = 2
+        }
     }
 
     defaultConfig {
@@ -28,6 +30,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "src/main/keepRules/rules.keep")
+            testProguardFiles("src/androidTest/keepRules/rules.keep")
         }
         getByName("release") {
             signingConfig = signingConfigs.getByName("debug")
