@@ -2,7 +2,8 @@ package app.sewolon.notificationhistoryviewer
 
 import android.content.pm.PackageManager
 import android.os.Bundle
-import android.util.Xml
+import android.os.SystemClock
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
@@ -23,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -66,6 +68,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.ImageBitmap
@@ -76,19 +79,21 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import java.io.File
-import java.io.StringReader
 import androidx.core.graphics.drawable.toBitmap
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.PullToRefresh
 import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
+import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.SmallTitle
@@ -125,52 +130,50 @@ import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.textureBlur
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
+import top.yukonga.miuix.kmp.utils.overScrollVertical
 
 class MainActivity : ComponentActivity() {
     private data class AppInfo(val name: String, val icon: ImageBitmap?)
     private data class EntryKey(val time: Long, val pkg: String, val title: String, val text: String)
     private data class NotificationGroup(val entries: List<HistoryReader.Entry>)
-    private data class SearchRecord(val entry: HistoryReader.Entry, val fields: List<String>)
+    private data class CachedHistory(val size: Long, val modified: Long, val entries: List<HistoryReader.Entry>)
 
     private var entries by mutableStateOf<List<HistoryReader.Entry>>(emptyList())
-    private var searchRecords by mutableStateOf<List<SearchRecord>>(emptyList())
     private val apps = mutableStateMapOf<String, AppInfo>()
     private var busy by mutableStateOf(false)
+    private var showPullRefresh by mutableStateOf(false)
     private var status by mutableStateOf("")
     private var query by mutableStateOf("")
     private var newBackupCount by mutableIntStateOf(0)
+    private var readStats by mutableStateOf("")
     private var searchScopes by mutableIntStateOf(0x3ff)
     private var useRegex by mutableStateOf(false)
     private var ignoreSeparators by mutableStateOf(false)
+    private var refreshThread: Thread? = null
+    private var destroyed = false
+    private var parsedBackups = emptyMap<String, CachedHistory>()
+    private var diskCacheReady = false
+    private var settingsFile: File? = null
+    private val settingsWriter = Executors.newSingleThreadExecutor()
+
+    override fun onDestroy() {
+        destroyed = true
+        refreshThread?.let(HistoryReader::cancel)
+        refreshThread = null
+        settingsWriter.shutdown()
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val preferences = getSharedPreferences("search_settings", MODE_PRIVATE)
-        if (!preferences.contains("package_migration_done")) {
-            try {
-                val xml = String(HistoryReader.rootRead(
-                    "cat /data/user/0/com.example.notificationhistoryviewer/shared_prefs/search_settings.xml"
-                ), Charsets.UTF_8)
-                val parser = Xml.newPullParser().apply { setInput(StringReader(xml)) }
-                val editor = preferences.edit()
-                while (parser.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
-                    if (parser.eventType != org.xmlpull.v1.XmlPullParser.START_TAG) continue
-                    when (parser.getAttributeValue(null, "name")) {
-                        "query" -> editor.putString("query", parser.nextText())
-                        "scopes" -> parser.getAttributeValue(null, "value")?.toIntOrNull()?.let { editor.putInt("scopes", it) }
-                        "regex" -> editor.putBoolean("regex", parser.getAttributeValue(null, "value") == "true")
-                        "separators" -> editor.putBoolean("separators", parser.getAttributeValue(null, "value") == "true")
-                    }
-                }
-                editor.putBoolean("package_migration_done", true).commit()
-            } catch (_: Exception) {
-                // A fresh installation has no old package data to migrate.
-            }
+        settingsFile = getExternalFilesDir(null)?.let { File(it, "search_settings.properties") }
+        val saved = settingsFile?.let(SearchSettings::load)
+        if (saved != null) {
+            query = saved.query
+            searchScopes = saved.scopes
+            useRegex = saved.regex
+            ignoreSeparators = saved.separators
         }
-        query = preferences.getString("query", "").orEmpty()
-        searchScopes = preferences.getInt("scopes", 0x3ff)
-        useRegex = preferences.getBoolean("regex", false)
-        ignoreSeparators = preferences.getBoolean("separators", false)
         enableEdgeToEdge()
         window.isNavigationBarContrastEnforced = false
         setContent {
@@ -186,91 +189,170 @@ class MainActivity : ComponentActivity() {
                 Screen()
             }
         }
-        refresh()
+        refresh(showPullIndicator = true)
     }
 
-    private fun refresh() {
+    private fun refresh(showPullIndicator: Boolean = false) {
         if (busy) return
         busy = true
+        showPullRefresh = showPullIndicator
+        readStats = ""
+        val knownApps = apps.toMap()
         status = getString(R.string.prepare_history)
-        thread {
+        refreshThread = thread {
             try {
-                runOnUiThread { status = getString(R.string.check_backup) }
+                val started = SystemClock.elapsedRealtime()
+                var stageStarted = started
+                fun logStage(stage: String) {
+                    val now = SystemClock.elapsedRealtime()
+                    Log.d("HistoryTiming", "$stage: ${now - stageStarted} ms")
+                    stageStarted = now
+                }
+                runOnUiThread { if (!destroyed) status = getString(R.string.check_backup) }
                 val backupDirectory = File(getExternalFilesDir(null) ?: throw IllegalStateException(getString(R.string.storage_unavailable)), "notification_history")
                 if (!backupDirectory.isDirectory && !backupDirectory.mkdirs()) throw IllegalStateException(getString(R.string.backup_directory_error))
-                runOnUiThread { status = getString(R.string.scan_system_files) }
+                runOnUiThread { if (!destroyed) status = getString(R.string.scan_system_files) }
                 val nativeNames = String(HistoryReader.rootRead("ls -1 ${HistoryReader.DIR}"))
                     .split(Regex("\\s+"))
                     .filter { it.matches(Regex("[0-9]{10,20}")) }
                     .toSet()
+                logStage("scan")
                 var backupCount = 0
                 var backupFailures = 0
-                nativeNames.forEachIndexed { index, name ->
+                val missing = nativeNames.filterTo(HashSet()) { !File(backupDirectory, it).exists() }
+                missing.chunked(100).forEach { batch ->
+                    if (Thread.currentThread().isInterrupted) return@thread
                     try {
-                        if (HistoryReader.backupIfMissing(name, backupDirectory)) backupCount++
-                    } catch (_: Exception) {
-                        backupFailures++
-                    }
-                    if (index % 5 == 0 || index == nativeNames.size - 1) {
-                        runOnUiThread { status = getString(R.string.backup_progress, index + 1, nativeNames.size) }
+                        HistoryReader.backupMissingBatch(batch, backupDirectory)
+                    } catch (e: Exception) {
+                        Log.w("HistoryTiming", "Batch backup failed; retrying missing files", e)
                     }
                 }
+                nativeNames.forEachIndexed { index, name ->
+                    if (Thread.currentThread().isInterrupted) return@thread
+                    if (name in missing) {
+                        if (File(backupDirectory, name).isFile) backupCount++
+                        else try {
+                            if (HistoryReader.backupIfMissing(name, backupDirectory)) backupCount++
+                        } catch (_: Exception) {
+                            backupFailures++
+                        }
+                    }
+                    if (index % 5 == 0 || index == nativeNames.size - 1) {
+                        runOnUiThread { if (!destroyed) status = getString(R.string.backup_progress, index + 1, nativeNames.size) }
+                    }
+                }
+                logStage("backup")
                 val names = (nativeNames + backupDirectory.listFiles().orEmpty()
                     .filter { it.isFile && it.name.matches(Regex("[0-9]{10,20}")) }
                     .map { it.name }).sortedDescending()
                 val loaded = ArrayList<HistoryReader.Entry>()
+                val nextCache = HashMap<String, CachedHistory>()
+                val diskCache = externalCacheDir?.let(::HistoryCache)
+                val diskIndex = if (parsedBackups.isEmpty()) diskCache?.loadAll() else null
+                var cacheChanged = !diskCacheReady && diskIndex == null
+                logStage("cache index")
+                var cacheHits = 0
                 var failures = 0
                 names.forEachIndexed { index, name ->
+                    if (Thread.currentThread().isInterrupted) return@thread
                     try {
                         val backup = File(backupDirectory, name)
-                        val bytes = if (backup.isFile) backup.readBytes()
-                        else HistoryReader.rootRead("cat ${HistoryReader.DIR}$name")
-                        val parsed = HistoryReader.parse(bytes)
+                        val backupSize = if (backup.isFile) backup.length() else -1L
+                        val backupModified = if (backup.isFile) backup.lastModified() else -1L
+                        val memoryCached = parsedBackups[name]?.takeIf {
+                            it.size == backupSize && it.modified == backupModified
+                        }
+                        val indexedCached = diskIndex?.get(name)?.takeIf {
+                            it.size == backupSize && it.modified == backupModified
+                        }?.let {
+                            CachedHistory(it.size, it.modified, it.entries)
+                        }
+                        val cached = memoryCached ?: indexedCached
+                        val parsed = if (cached != null) {
+                            cacheHits++
+                            cached.entries
+                        } else {
+                            val bytes = if (backup.isFile) backup.readBytes()
+                                else HistoryReader.rootRead("cat ${HistoryReader.DIR}$name")
+                            HistoryReader.parse(bytes)
+                        }
                         val systemPath = HistoryReader.DIR + name
                         parsed.forEach { entry ->
                             entry.source = if (backup.isFile) "$systemPath\n${backup.absolutePath}" else systemPath
+                        }
+                        if (backupSize >= 0 && backup.length() == backupSize && backup.lastModified() == backupModified) {
+                            nextCache[name] = cached ?: CachedHistory(backupSize, backupModified, parsed)
+                            if (cached == null || (diskIndex != null && indexedCached == null)
+                                || (diskIndex == null && diskCacheReady && memoryCached == null)) cacheChanged = true
                         }
                         loaded.addAll(parsed)
                     } catch (_: Exception) {
                         failures++
                     }
                     if (index % 5 == 0 || index == names.lastIndex) {
-                        runOnUiThread { status = getString(R.string.parse_progress, index + 1, names.size) }
+                        runOnUiThread { if (!destroyed) status = getString(R.string.parse_progress, index + 1, names.size, cacheHits) }
                     }
                 }
-                runOnUiThread { status = getString(R.string.read_system_memory) }
+                logStage("parse files ($cacheHits cached of ${names.size})")
+                if (nextCache.keys != (diskIndex?.keys ?: parsedBackups.keys)) cacheChanged = true
+                if (cacheChanged && diskCache?.saveAll(nextCache.mapValues { (_, item) ->
+                        HistoryCache.CachedFile(item.size, item.modified, item.entries)
+                    }) == true) {
+                    diskCacheReady = true
+                } else if (diskIndex != null) {
+                    diskCacheReady = true
+                }
+                logStage("cache save")
+                runOnUiThread { if (!destroyed) status = getString(R.string.read_system_memory) }
                 var systemError: String? = null
                 try {
                     loaded.addAll(HistoryReader.readSystemHistory(applicationInfo.sourceDir))
                 } catch (e: Exception) {
                     systemError = e.message ?: e.toString()
                 }
-                runOnUiThread { status = getString(R.string.merge_records) }
-                val unique = loaded.distinctBy { EntryKey(it.time, it.pkg, it.title, it.text) }
-                    .sortedByDescending { it.time }
-                val packages = unique.map { it.pkg }.distinct()
+                logStage("system memory")
+                runOnUiThread { if (!destroyed) status = getString(R.string.merge_records) }
+                val seen = HashSet<EntryKey>()
+                loaded.removeAll { !seen.add(EntryKey(it.time, it.pkg, it.title, it.text)) }
+                loaded.sortByDescending { it.time }
+                logStage("merge and sort")
+                val packages = loaded.asSequence().map { it.pkg }.distinct().toList()
                 val info = HashMap<String, AppInfo>()
                 packages.forEachIndexed { index, packageName ->
-                    info[packageName] = loadAppInfo(packageName)
+                    if (Thread.currentThread().isInterrupted) return@thread
+                    info[packageName] = knownApps[packageName] ?: loadAppInfo(packageName)
                     if (index % 10 == 0 || index == packages.lastIndex) {
-                        runOnUiThread { status = getString(R.string.app_info_progress, index + 1, packages.size) }
+                        runOnUiThread { if (!destroyed) status = getString(R.string.app_info_progress, index + 1, packages.size) }
                     }
                 }
-                val indexed = indexEntries(unique, info)
+                logStage("app info (${packages.size} packages)")
+                if (Thread.currentThread().isInterrupted) return@thread
+                val elapsedMs = SystemClock.elapsedRealtime() - started
                 runOnUiThread {
-                    entries = unique
-                    searchRecords = indexed
+                    if (destroyed) return@runOnUiThread
+                    parsedBackups = nextCache
+                    entries = loaded
                     newBackupCount = backupCount
+                    readStats = getString(R.string.read_stats, cacheHits, nextCache.size, elapsedMs)
                     apps.clear()
                     apps.putAll(info)
                     busy = false
-                    status = getString(R.string.result_summary, unique.size, backupCount) +
+                    showPullRefresh = false
+                    status = getString(R.string.result_summary, loaded.size, backupCount) +
                         (if (backupFailures > 0) getString(R.string.backup_failures, backupFailures) else "") +
                         (if (failures > 0) getString(R.string.read_failures, failures) else "") +
                         (if (systemError != null) getString(R.string.memory_failure) else "")
+                    Log.d("HistoryTiming", "total: ${SystemClock.elapsedRealtime() - started} ms")
                 }
             } catch (e: Exception) {
-                runOnUiThread { busy = false; status = getString(R.string.read_error, e.message ?: e.toString()) }
+                runOnUiThread {
+                    if (!destroyed) {
+                        busy = false
+                        showPullRefresh = false
+                        status = getString(R.string.read_error, e.message ?: e.toString())
+                    }
+                }
             }
         }
     }
@@ -316,21 +398,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun saveSearch() {
-        getSharedPreferences("search_settings", MODE_PRIVATE).edit()
-            .putString("query", query).putInt("scopes", searchScopes)
-            .putBoolean("regex", useRegex).putBoolean("separators", ignoreSeparators).apply()
+        val file = settingsFile ?: return
+        val values = SearchSettings.Values(query, searchScopes, useRegex, ignoreSeparators)
+        settingsWriter.execute { SearchSettings.save(file, values) }
     }
 
-    private val separators = Regex("[\\s\\u3000_\\-:./()（）：。／－＿~|～｜]+")
-
-    private fun indexEntries(data: List<HistoryReader.Entry>, names: Map<String, AppInfo>): List<SearchRecord> {
-        val format = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-        return data.map { entry -> SearchRecord(entry, listOf(
-            names[entry.pkg]?.name.orEmpty(), entry.pkg, entry.title, entry.text,
-            format.format(Date(entry.time)), entry.userId.takeIf { it >= 0 }?.toString().orEmpty(),
-            entry.channelName, entry.channelId, entry.conversationId, entry.source
-        )) }
-    }
+    private val separators = Regex("[\\s\\u3000_\\-:./()（）：。／－＿~|～｜·…\\uFF01-\\uFF0F\\uFF1A-\\uFF20\\uFF3B-\\uFF40\\uFF5B-\\uFF65]+")
 
     @Composable
     private fun NotificationRow(
@@ -411,21 +484,28 @@ class MainActivity : ComponentActivity() {
         }
         val search = query.trim()
         var filtered by remember { mutableStateOf<List<HistoryReader.Entry>>(emptyList()) }
-        LaunchedEffect(searchRecords, search, searchScopes, useRegex, ignoreSeparators) {
+        LaunchedEffect(entries, search, searchScopes, useRegex, ignoreSeparators) {
             if (search.isNotEmpty()) delay(120)
-            val records = searchRecords
+            val records = entries
+            val appNames = apps.toMap()
             val scopeMask = searchScopes
             val regexMode = useRegex
             val removeSeparators = ignoreSeparators
             filtered = withContext(Dispatchers.Default) {
-                if (search.isEmpty()) records.map { it.entry } else {
+                if (search.isEmpty()) records else {
                     val normalizedTerm = if (removeSeparators) search.replace(separators, "") else search
                     val pattern = if (regexMode) runCatching { Regex(search, RegexOption.IGNORE_CASE) }.getOrNull() else null
                     val plainRegex = regexMode && normalizedTerm.none { it in "\\[]{}+*?^$|.()" }
-                    records.asSequence().filter { record ->
-                        record.fields.indices.any { index ->
+                    val format = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+                    records.asSequence().filter { entry ->
+                        val fields = listOf(
+                            appNames[entry.pkg]?.name.orEmpty(), entry.pkg, entry.title, entry.text,
+                            format.format(Date(entry.time)), entry.userId.takeIf { it >= 0 }?.toString().orEmpty(),
+                            entry.channelName, entry.channelId, entry.conversationId, entry.source
+                        )
+                        fields.indices.any { index ->
                             if (scopeMask and (1 shl index) == 0) false else {
-                                val raw = record.fields[index]
+                                val raw = fields[index]
                                 if (regexMode && pattern?.containsMatchIn(raw) == true) true
                                 else if (removeSeparators && (!regexMode || plainRegex))
                                     raw.replace(separators, "").contains(normalizedTerm, ignoreCase = true)
@@ -433,7 +513,7 @@ class MainActivity : ComponentActivity() {
                                 else raw.contains(search, ignoreCase = true)
                             }
                         }
-                    }.map { it.entry }.toList()
+                    }.toList()
                 }
             }
         }
@@ -446,7 +526,17 @@ class MainActivity : ComponentActivity() {
         }
         val expandedGroups = remember { mutableStateMapOf<EntryKey, Boolean>() }
         val revealedRemainderGroups = remember { mutableStateMapOf<EntryKey, Boolean>() }
+        LaunchedEffect(groups) {
+            val activeKeys = groups.asSequence().filter { it.entries.size >= 3 }.map { group ->
+                group.entries.first().let { EntryKey(it.time, it.pkg, it.title, it.text) }
+            }.toSet()
+            expandedGroups.keys.retainAll(activeKeys)
+            revealedRemainderGroups.keys.retainAll(activeKeys)
+        }
         val listState = rememberLazyListState()
+        val listAtTop by remember { derivedStateOf {
+            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+        } }
         val pullToRefreshState = rememberPullToRefreshState()
         val scopeLabels = listOf(R.string.scope_app, R.string.detail_package, R.string.detail_title,
             R.string.detail_content, R.string.detail_time, R.string.detail_user_id,
@@ -455,10 +545,42 @@ class MainActivity : ComponentActivity() {
         val sourceCounts = remember(entries) { entries.groupingBy { it.source }.eachCount() }
         val coroutineScope = rememberCoroutineScope()
         val dateFormat = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
+        var touchActive by remember { mutableStateOf(false) }
         val scrollBehavior = MiuixScrollBehavior()
+        val pullScrollBehavior = remember(scrollBehavior) {
+            object : ScrollBehavior by scrollBehavior {
+                override val nestedScrollConnection = object : NestedScrollConnection by scrollBehavior.nestedScrollConnection {
+                    private var settleJob: Job? = null
+
+                    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                        if (source == NestedScrollSource.UserInput) settleJob?.cancel()
+                        return scrollBehavior.nestedScrollConnection.onPreScroll(available, source)
+                    }
+
+                    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                        settleJob?.cancel()
+                        if (!listAtTop) {
+                            settleJob = coroutineScope.launch {
+                                scrollBehavior.nestedScrollConnection.onPostFling(consumed, available)
+                            }
+                        }
+                        return Velocity.Zero
+                    }
+                }
+            }
+        }
+        LaunchedEffect(listAtTop, touchActive, listState.isScrollInProgress) {
+            if (listAtTop && !touchActive && !listState.isScrollInProgress) {
+                animate(scrollBehavior.state.heightOffset, 0f, animationSpec = tween(180)) { value, _ ->
+                    scrollBehavior.state.heightOffset = value
+                }
+                scrollBehavior.state.contentOffset = 0f
+            }
+        }
         val density = LocalDensity.current
         val screenWidth = LocalConfiguration.current.screenWidthDp.dp
-        var barHeight by remember { mutableStateOf(200.dp) }
+        var barHeight by remember { mutableStateOf(0.dp) }
+        val currentBarHeight = (barHeight + with(density) { scrollBehavior.state.heightOffset.toDp() }).coerceAtLeast(0.dp)
         val blurEnabled = isRuntimeShaderSupported()
         val topColor = if (isSystemInDarkTheme()) Color.Black else MiuixTheme.colorScheme.background
         val backdrop = if (blurEnabled) rememberLayerBackdrop {
@@ -468,16 +590,22 @@ class MainActivity : ComponentActivity() {
         Scaffold(containerColor = topColor, contentWindowInsets = WindowInsets(0)) {
         Box(
             Modifier.fillMaxSize().background(topColor).imePadding()
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) touchActive = awaitPointerEvent().changes.any { it.pressed }
+                    }
+                }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) { focusManager.clearFocus(); keyboard?.hide() }
         ) {
             PullToRefresh(
-                isRefreshing = busy,
-                onRefresh = { selectionFeedback(); dismissSearchFocus(); refresh() },
+                isRefreshing = busy && showPullRefresh,
+                onRefresh = { selectionFeedback(); dismissSearchFocus(); refresh(showPullIndicator = true) },
                 pullToRefreshState = pullToRefreshState,
-                contentPadding = PaddingValues(top = barHeight),
+                topAppBarScrollBehavior = pullScrollBehavior,
+                contentPadding = PaddingValues(top = currentBarHeight),
                 refreshTexts = listOf(
                     stringResource(R.string.refresh_pulling),
                     stringResource(R.string.refresh_release),
@@ -486,12 +614,12 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 LazyColumn(
-                    Modifier.fillMaxSize().scrollEndHaptic()
+                    Modifier.fillMaxSize().scrollEndHaptic().overScrollVertical()
                         .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier)
-                        .nestedScroll(listFocusDismiss)
-                        .nestedScroll(scrollBehavior.nestedScrollConnection),
+                        .nestedScroll(listFocusDismiss),
                     state = listState,
-                    contentPadding = PaddingValues(top = barHeight, bottom = 32.dp)
+                    contentPadding = PaddingValues(top = currentBarHeight, bottom = 32.dp),
+                    overscrollEffect = null
                 ) {
                     if (groups.isNotEmpty()) item { HorizontalDivider() }
                     if (!busy && filtered.isEmpty()) {
@@ -598,14 +726,21 @@ class MainActivity : ComponentActivity() {
                     largeTitle = stringResource(R.string.screen_title),
                     color = Color.Transparent,
                     scrollBehavior = scrollBehavior,
-                    modifier = Modifier.fillMaxWidth().onSizeChanged { barHeight = with(density) { it.height.toDp() } },
+                    modifier = Modifier.fillMaxWidth().onSizeChanged {
+                        val measuredHeight = with(density) { it.height.toDp() }
+                        if (measuredHeight > barHeight) barHeight = measuredHeight
+                    },
                     navigationIcon = {
                         AnimatedVisibility(
                             visible = listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0,
                             enter = fadeIn() + slideInVertically { it / 2 },
                             exit = fadeOut() + slideOutVertically { it / 2 }
                         ) {
-                            IconButton(onClick = { clickFeedback(); dismissSearchFocus(); coroutineScope.launch { listState.animateScrollToItem(0) } }) {
+                            IconButton(onClick = { clickFeedback(); dismissSearchFocus(); coroutineScope.launch {
+                                listState.animateScrollToItem(0)
+                                scrollBehavior.state.heightOffset = 0f
+                                scrollBehavior.state.contentOffset = 0f
+                            } }) {
                                 Icon(imageVector = MiuixIcons.Back, contentDescription = stringResource(R.string.back_to_top),
                                     modifier = Modifier.size(24.dp).graphicsLayer { rotationZ = 90f })
                             }
@@ -639,6 +774,10 @@ class MainActivity : ComponentActivity() {
                                 style = MiuixTheme.textStyles.body2,
                                 modifier = Modifier.padding(start = 10.dp)
                             )
+                            if (!busy && readStats.isNotEmpty()) {
+                                Text(readStats, style = MiuixTheme.textStyles.body2,
+                                    modifier = Modifier.padding(start = 10.dp))
+                            }
                             Spacer(Modifier.height(8.dp))
                             val searchDescription = stringResource(R.string.search_hint)
                             val clearSearchDescription = stringResource(R.string.clear_search)

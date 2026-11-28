@@ -2,6 +2,8 @@ package app.sewolon.notificationhistoryviewer;
 
 import android.os.IBinder;
 import java.io.ByteArrayOutputStream;
+import java.io.BufferedOutputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 
@@ -17,9 +19,10 @@ public final class SystemHistoryDump {
         Class<?> historyClass = Class.forName("android.app.NotificationHistory");
         Method hasNext = historyClass.getMethod("hasNextNotification");
         Method next = historyClass.getMethod("getNextNotification");
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        OutputStream output = new BufferedOutputStream(System.out, 64 * 1024);
         Method packageMethod = null, timeMethod = null, titleMethod = null, textMethod = null;
         Method channelNameMethod = null, channelIdMethod = null, conversationMethod = null, userMethod = null, iconMethod = null;
+        Method iconTypeMethod = null, iconPackageMethod = null, iconResourceMethod = null;
         while ((Boolean) hasNext.invoke(history)) {
             Object item = next.invoke(history);
             if (item == null) break;
@@ -44,9 +47,12 @@ public final class SystemHistoryDump {
             String conversationId = (String) conversationMethod.invoke(item);
             int userId = (Integer) userMethod.invoke(item);
             Object icon = iconMethod.invoke(item);
-            Object iconType = icon == null ? null : icon.getClass().getMethod("getType").invoke(icon);
-            String iconPackage = icon == null ? "" : (String) icon.getClass().getMethod("getResPackage").invoke(icon);
-            int iconResource = icon == null ? 0 : (Integer) icon.getClass().getMethod("getResId").invoke(icon);
+            if (icon != null && iconTypeMethod == null) {
+                Class<?> iconClass = icon.getClass();
+                iconTypeMethod = iconClass.getMethod("getType");
+                iconPackageMethod = iconClass.getMethod("getResPackage");
+                iconResourceMethod = iconClass.getMethod("getResId");
+            }
             ByteArrayOutputStream record = new ByteArrayOutputStream();
             writeString(record, 1, pkg);
             writeVarintField(record, 9, time);
@@ -58,33 +64,34 @@ public final class SystemHistoryDump {
             writeString(record, 13, conversationId);
             if (icon != null) {
                 ByteArrayOutputStream iconRecord = new ByteArrayOutputStream();
-                writeVarintField(iconRecord, 1, ((Number) iconType).longValue());
+                writeVarintField(iconRecord, 1, ((Number) iconTypeMethod.invoke(icon)).longValue());
+                int iconResource = (Integer) iconResourceMethod.invoke(icon);
+                String iconPackage = (String) iconPackageMethod.invoke(icon);
                 if (iconResource != 0) writeVarintField(iconRecord, 3, iconResource);
                 if (iconPackage != null && !iconPackage.isEmpty()) writeString(iconRecord, 4, iconPackage);
                 writeBytesField(record, 12, iconRecord.toByteArray());
             }
             writeBytesField(output, 3, record.toByteArray());
         }
-        System.out.write(output.toByteArray());
-        System.out.flush();
+        output.flush();
     }
 
-    private static void writeString(ByteArrayOutputStream out, int field, String value) {
+    private static void writeString(ByteArrayOutputStream out, int field, String value) throws java.io.IOException {
         writeBytesField(out, field, (value == null ? "" : value).getBytes(StandardCharsets.UTF_8));
     }
 
-    private static void writeBytesField(ByteArrayOutputStream out, int field, byte[] value) {
+    private static void writeBytesField(OutputStream out, int field, byte[] value) throws java.io.IOException {
         writeVarint(out, field * 8L + 2L);
         writeVarint(out, value.length);
         out.write(value, 0, value.length);
     }
 
-    private static void writeVarintField(ByteArrayOutputStream out, int field, long value) {
+    private static void writeVarintField(OutputStream out, int field, long value) throws java.io.IOException {
         writeVarint(out, field * 8L);
         writeVarint(out, value);
     }
 
-    private static void writeVarint(ByteArrayOutputStream out, long value) {
+    private static void writeVarint(OutputStream out, long value) throws java.io.IOException {
         while ((value & ~127L) != 0) {
             out.write(((int) value & 127) | 128);
             value >>>= 7;
