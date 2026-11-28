@@ -135,6 +135,7 @@ import top.yukonga.miuix.kmp.utils.overScrollVertical
 class MainActivity : ComponentActivity() {
     private data class AppInfo(val name: String, val icon: ImageBitmap?)
     private data class EntryKey(val time: Long, val pkg: String, val title: String, val text: String)
+    private data class TimePackageKey(val time: Long, val pkg: String)
     private data class NotificationGroup(val entries: List<HistoryReader.Entry>)
     private data class CachedHistory(val size: Long, val modified: Long, val entries: List<HistoryReader.Entry>)
 
@@ -208,18 +209,36 @@ class MainActivity : ComponentActivity() {
                     Log.d("HistoryTiming", "$stage: ${now - stageStarted} ms")
                     stageStarted = now
                 }
-                runOnUiThread { if (!destroyed) status = getString(R.string.check_backup) }
-                val backupDirectory = File(getExternalFilesDir(null) ?: throw IllegalStateException(getString(R.string.storage_unavailable)), "notification_history")
-                if (!backupDirectory.isDirectory && !backupDirectory.mkdirs()) throw IllegalStateException(getString(R.string.backup_directory_error))
-                runOnUiThread { if (!destroyed) status = getString(R.string.scan_system_files) }
+                fun updateStatus(value: String) {
+                    runOnUiThread { if (!destroyed) status = value }
+                }
+                val backupDirectory = File(getExternalFilesDir(null)
+                    ?: throw IllegalStateException(getString(R.string.storage_unavailable)), "notification_history")
+                if (!backupDirectory.isDirectory && !backupDirectory.mkdirs())
+                    throw IllegalStateException(getString(R.string.backup_directory_error))
+                updateStatus(getString(R.string.scan_system_files))
                 val nativeNames = String(HistoryReader.rootRead("ls -1 ${HistoryReader.DIR}"))
                     .split(Regex("\\s+"))
                     .filter { it.matches(Regex("[0-9]{10,20}")) }
                     .toSet()
                 logStage("scan")
+
+                // The live system history is useful before old backup files finish loading.
+                updateStatus(getString(R.string.read_system_memory))
+                var systemError: String? = null
+                val memoryEntries = try {
+                    HistoryReader.readSystemHistory(applicationInfo.sourceDir)
+                } catch (e: Exception) {
+                    systemError = e.message ?: e.toString()
+                    emptyList()
+                }
+                logStage("system memory")
+                if (Thread.currentThread().isInterrupted) return@thread
+
+                val missing = nativeNames.filterTo(HashSet()) { !File(backupDirectory, it).isFile }
                 var backupCount = 0
                 var backupFailures = 0
-                val missing = nativeNames.filterTo(HashSet()) { !File(backupDirectory, it).exists() }
+                if (missing.isNotEmpty()) updateStatus(getString(R.string.check_backup))
                 missing.chunked(100).forEach { batch ->
                     if (Thread.currentThread().isInterrupted) return@thread
                     try {
@@ -228,34 +247,56 @@ class MainActivity : ComponentActivity() {
                         Log.w("HistoryTiming", "Batch backup failed; retrying missing files", e)
                     }
                 }
-                nativeNames.forEachIndexed { index, name ->
+                missing.forEachIndexed { index, name ->
                     if (Thread.currentThread().isInterrupted) return@thread
-                    if (name in missing) {
-                        if (File(backupDirectory, name).isFile) backupCount++
-                        else try {
-                            if (HistoryReader.backupIfMissing(name, backupDirectory)) backupCount++
-                        } catch (_: Exception) {
-                            backupFailures++
-                        }
+                    if (File(backupDirectory, name).isFile) backupCount++
+                    else try {
+                        if (HistoryReader.backupIfMissing(name, backupDirectory)) backupCount++
+                    } catch (_: Exception) {
+                        backupFailures++
                     }
-                    if (index % 5 == 0 || index == nativeNames.size - 1) {
-                        runOnUiThread { if (!destroyed) status = getString(R.string.backup_progress, index + 1, nativeNames.size) }
-                    }
+                    if (index % 5 == 0 || index == missing.size - 1)
+                        updateStatus(getString(R.string.backup_progress, index + 1, missing.size))
                 }
                 logStage("backup")
+
                 val names = (nativeNames + backupDirectory.listFiles().orEmpty()
                     .filter { it.isFile && it.name.matches(Regex("[0-9]{10,20}")) }
                     .map { it.name }).sortedDescending()
-                val loaded = ArrayList<HistoryReader.Entry>()
+                val latestBackup = names.firstOrNull()
+                val priorityNames = names.filter { it in missing || it == latestBackup }
+                val prioritySet = priorityNames.toHashSet()
+                val remainingNames = names.filterNot { it in prioritySet }
+                val loaded = LinkedHashMap<EntryKey, HistoryReader.Entry>()
+                val byTimePackage = HashMap<TimePackageKey, MutableList<EntryKey>>()
+                val appInfo = HashMap<String, AppInfo>()
                 val nextCache = HashMap<String, CachedHistory>()
-                val diskCache = externalCacheDir?.let(::HistoryCache)
-                val diskIndex = if (parsedBackups.isEmpty()) diskCache?.loadAll() else null
-                var cacheChanged = !diskCacheReady && diskIndex == null
-                logStage("cache index")
                 var cacheHits = 0
                 var failures = 0
-                names.forEachIndexed { index, name ->
-                    if (Thread.currentThread().isInterrupted) return@thread
+                var processedFiles = 0
+                var matchedFileSources = 0
+                fun addRecords(records: List<HistoryReader.Entry>) {
+                    for (entry in records) {
+                        val key = EntryKey(entry.time, entry.pkg, entry.title, entry.text)
+                        val timePackage = TimePackageKey(entry.time, entry.pkg)
+                        val matchingKey = if (key in loaded) key else if (entry.source != "@system-memory")
+                            byTimePackage[timePackage]?.firstOrNull { priorKey ->
+                                val prior = loaded[priorKey]
+                                prior != null && prior.source.startsWith("@system-memory") &&
+                                    prior.matchesFile(entry)
+                            } else null
+                        val existing = matchingKey?.let(loaded::get)
+                        if (existing == null) {
+                            loaded[key] = entry
+                            byTimePackage.getOrPut(timePackage) { ArrayList() }.add(key)
+                        } else if (existing.source.startsWith("@system-memory") && entry.source != "@system-memory") {
+                            loaded[matchingKey] = existing.mergeMissingFrom(entry)
+                            if (existing.source == "@system-memory") matchedFileSources++
+                        }
+                    }
+                }
+                fun loadFile(name: String, diskIndex: Map<String, HistoryCache.CachedFile>?) {
+                    if (Thread.currentThread().isInterrupted) return
                     try {
                         val backup = File(backupDirectory, name)
                         val backupSize = if (backup.isFile) backup.length() else -1L
@@ -265,9 +306,7 @@ class MainActivity : ComponentActivity() {
                         }
                         val indexedCached = diskIndex?.get(name)?.takeIf {
                             it.size == backupSize && it.modified == backupModified
-                        }?.let {
-                            CachedHistory(it.size, it.modified, it.entries)
-                        }
+                        }?.let { CachedHistory(it.size, it.modified, it.entries) }
                         val cached = memoryCached ?: indexedCached
                         val parsed = if (cached != null) {
                             cacheHits++
@@ -278,65 +317,81 @@ class MainActivity : ComponentActivity() {
                             HistoryReader.parse(bytes)
                         }
                         val systemPath = HistoryReader.DIR + name
-                        parsed.forEach { entry ->
-                            entry.source = if (backup.isFile) "$systemPath\n${backup.absolutePath}" else systemPath
-                        }
-                        if (backupSize >= 0 && backup.length() == backupSize && backup.lastModified() == backupModified) {
+                        val source = if (backup.isFile) "$systemPath\n${backup.absolutePath}" else systemPath
+                        parsed.forEach { it.source = source }
+                        if (backupSize >= 0 && backup.length() == backupSize && backup.lastModified() == backupModified)
                             nextCache[name] = cached ?: CachedHistory(backupSize, backupModified, parsed)
-                            if (cached == null || (diskIndex != null && indexedCached == null)
-                                || (diskIndex == null && diskCacheReady && memoryCached == null)) cacheChanged = true
-                        }
-                        loaded.addAll(parsed)
+                        addRecords(parsed)
                     } catch (_: Exception) {
                         failures++
                     }
-                    if (index % 5 == 0 || index == names.lastIndex) {
-                        runOnUiThread { if (!destroyed) status = getString(R.string.parse_progress, index + 1, names.size, cacheHits) }
-                    }
+                    processedFiles++
+                    if (processedFiles % 5 == 0 || processedFiles == names.size)
+                        updateStatus(getString(R.string.parse_progress, processedFiles, names.size, cacheHits))
                 }
-                logStage("parse files ($cacheHits cached of ${names.size})")
-                if (nextCache.keys != (diskIndex?.keys ?: parsedBackups.keys)) cacheChanged = true
+                fun publish(announce: Boolean = false) {
+                    val snapshot = loaded.values.sortedByDescending { it.time }
+                    for (pkg in snapshot.asSequence().map { it.pkg }.distinct()) {
+                        if (Thread.currentThread().isInterrupted) return
+                        if (pkg !in appInfo) appInfo[pkg] = knownApps[pkg] ?: loadAppInfo(pkg)
+                    }
+                    val infoSnapshot = appInfo.toMap()
+                    val shown = java.util.concurrent.CountDownLatch(1)
+                    runOnUiThread {
+                        try {
+                            if (!destroyed) {
+                                apps.putAll(infoSnapshot)
+                                entries = snapshot
+                                newBackupCount = backupCount
+                            }
+                        } finally {
+                            shown.countDown()
+                        }
+                    }
+                    if (announce) shown.await()
+                }
+
+                addRecords(memoryEntries)
+                priorityNames.forEach { name ->
+                    if (Thread.currentThread().isInterrupted) return@thread
+                    loadFile(name, null)
+                }
+                if (Thread.currentThread().isInterrupted) return@thread
+                publish(announce = true)
+                logStage("first list (${loaded.size} records)")
+
+                // Read the aggregate cache only after the newest records are visible.
+                val diskCache = externalCacheDir?.let(::HistoryCache)
+                val diskIndex = if (parsedBackups.isEmpty()) diskCache?.loadAll() else null
+                logStage("cache index")
+                remainingNames.forEach { name ->
+                    if (Thread.currentThread().isInterrupted) return@thread
+                    loadFile(name, diskIndex)
+                }
+                if (remainingNames.isNotEmpty()) publish()
+                logStage("older files ($cacheHits cached of ${names.size}, $matchedFileSources memory records matched files)")
+                if (Thread.currentThread().isInterrupted) return@thread
+                val cacheChanged = diskIndex == null && !diskCacheReady ||
+                    nextCache.keys != (diskIndex?.keys ?: parsedBackups.keys) ||
+                    nextCache.any { (name, item) ->
+                        val prior = diskIndex?.get(name) ?: parsedBackups[name]
+                        when (prior) {
+                            is HistoryCache.CachedFile -> prior.size != item.size || prior.modified != item.modified
+                            is CachedHistory -> prior.size != item.size || prior.modified != item.modified
+                            else -> true
+                        }
+                    }
                 if (cacheChanged && diskCache?.saveAll(nextCache.mapValues { (_, item) ->
                         HistoryCache.CachedFile(item.size, item.modified, item.entries)
-                    }) == true) {
-                    diskCacheReady = true
-                } else if (diskIndex != null) {
-                    diskCacheReady = true
-                }
+                    }) == true) diskCacheReady = true
+                else if (diskIndex != null) diskCacheReady = true
                 logStage("cache save")
-                runOnUiThread { if (!destroyed) status = getString(R.string.read_system_memory) }
-                var systemError: String? = null
-                try {
-                    loaded.addAll(HistoryReader.readSystemHistory(applicationInfo.sourceDir))
-                } catch (e: Exception) {
-                    systemError = e.message ?: e.toString()
-                }
-                logStage("system memory")
-                runOnUiThread { if (!destroyed) status = getString(R.string.merge_records) }
-                val seen = HashSet<EntryKey>()
-                loaded.removeAll { !seen.add(EntryKey(it.time, it.pkg, it.title, it.text)) }
-                loaded.sortByDescending { it.time }
-                logStage("merge and sort")
-                val packages = loaded.asSequence().map { it.pkg }.distinct().toList()
-                val info = HashMap<String, AppInfo>()
-                packages.forEachIndexed { index, packageName ->
-                    if (Thread.currentThread().isInterrupted) return@thread
-                    info[packageName] = knownApps[packageName] ?: loadAppInfo(packageName)
-                    if (index % 10 == 0 || index == packages.lastIndex) {
-                        runOnUiThread { if (!destroyed) status = getString(R.string.app_info_progress, index + 1, packages.size) }
-                    }
-                }
-                logStage("app info (${packages.size} packages)")
-                if (Thread.currentThread().isInterrupted) return@thread
+
                 val elapsedMs = SystemClock.elapsedRealtime() - started
                 runOnUiThread {
                     if (destroyed) return@runOnUiThread
                     parsedBackups = nextCache
-                    entries = loaded
-                    newBackupCount = backupCount
                     readStats = getString(R.string.read_stats, cacheHits, nextCache.size, elapsedMs)
-                    apps.clear()
-                    apps.putAll(info)
                     busy = false
                     showPullRefresh = false
                     status = getString(R.string.result_summary, loaded.size, backupCount) +
@@ -457,6 +512,14 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Screen() {
         var selectedEntry by remember { mutableStateOf<HistoryReader.Entry?>(null) }
+        val currentSelectedEntry = remember(selectedEntry, entries) {
+            selectedEntry?.let { selected ->
+                entries.firstOrNull {
+                    it.time == selected.time && it.pkg == selected.pkg &&
+                        it.title == selected.title && it.text == selected.text
+                } ?: selected
+            }
+        }
         var sheetOpen by remember { mutableStateOf(false) }
         var scopeOpen by remember { mutableStateOf(false) }
         var searchExpanded by remember { mutableStateOf(false) }
@@ -580,6 +643,7 @@ class MainActivity : ComponentActivity() {
         val density = LocalDensity.current
         val screenWidth = LocalConfiguration.current.screenWidthDp.dp
         var barHeight by remember { mutableStateOf(0.dp) }
+        var completedStatusHeight by remember { mutableStateOf(0.dp) }
         val currentBarHeight = (barHeight + with(density) { scrollBehavior.state.heightOffset.toDp() }).coerceAtLeast(0.dp)
         val blurEnabled = isRuntimeShaderSupported()
         val topColor = if (isSystemInDarkTheme()) Color.Black else MiuixTheme.colorScheme.background
@@ -764,19 +828,30 @@ class MainActivity : ComponentActivity() {
                     },
                     bottomContent = {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                            Text(
-                                if (busy) status else buildString {
-                                    append(getString(R.string.total_count, entries.size))
-                                    append(" | ")
-                                    append(getString(R.string.filtered_count, filtered.size))
-                                    if (newBackupCount > 0) { append(" | "); append(getString(R.string.new_backup_count, newBackupCount)) }
-                                },
-                                style = MiuixTheme.textStyles.body2,
-                                modifier = Modifier.padding(start = 10.dp)
-                            )
-                            if (!busy && readStats.isNotEmpty()) {
-                                Text(readStats, style = MiuixTheme.textStyles.body2,
-                                    modifier = Modifier.padding(start = 10.dp))
+                            val textStyle = MiuixTheme.textStyles.body2
+                            Box(Modifier.fillMaxWidth()
+                                .then(if (busy && completedStatusHeight > 0.dp)
+                                    Modifier.heightIn(min = completedStatusHeight) else Modifier)
+                                .onSizeChanged {
+                                    if (!busy && readStats.isNotEmpty())
+                                        completedStatusHeight = with(density) { it.height.toDp() }
+                                }) {
+                                Column {
+                                    Text(
+                                        if (busy) status else buildString {
+                                            append(getString(R.string.total_count, entries.size))
+                                            append(" | ")
+                                            append(getString(R.string.filtered_count, filtered.size))
+                                            if (newBackupCount > 0) { append(" | "); append(getString(R.string.new_backup_count, newBackupCount)) }
+                                        },
+                                        style = textStyle,
+                                        modifier = Modifier.padding(start = 10.dp)
+                                    )
+                                    if (!busy && readStats.isNotEmpty()) {
+                                        Text(readStats, style = textStyle,
+                                            modifier = Modifier.padding(start = 10.dp))
+                                    }
+                                }
                             }
                             Spacer(Modifier.height(8.dp))
                             val searchDescription = stringResource(R.string.search_hint)
@@ -909,7 +984,7 @@ class MainActivity : ComponentActivity() {
         }
         WindowBottomSheet(
             show = sheetOpen,
-            title = selectedEntry?.let { apps[it.pkg]?.name ?: it.pkg },
+            title = currentSelectedEntry?.let { apps[it.pkg]?.name ?: it.pkg },
             backgroundColor = MiuixTheme.colorScheme.surfaceContainerHigh,
             startAction = {
                 val dismissState = LocalDismissState.current
@@ -938,7 +1013,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            selectedEntry?.let { entry ->
+            currentSelectedEntry?.let { entry ->
                 val packageInfo = apps[entry.pkg]
                 val appName = packageInfo?.name ?: entry.pkg
                 val notificationIcon = remember(entry) { loadNotificationIcon(entry) }
@@ -972,8 +1047,14 @@ class MainActivity : ComponentActivity() {
                             DetailField(stringResource(R.string.detail_conversation_id), entry.conversationId.ifEmpty { stringResource(R.string.detail_unavailable) })
                             if (entry.title.isNotEmpty()) DetailField(stringResource(R.string.detail_title), entry.title)
                             if (entry.text.isNotEmpty()) DetailField(stringResource(R.string.detail_content), entry.text)
-                            val sourceValue = if (entry.source == "@system-memory") stringResource(R.string.detail_source_memory)
-                                else entry.source.replace("\n", "\n${stringResource(R.string.detail_source_backup)}: ")
+                            val memorySource = stringResource(R.string.detail_source_memory)
+                            val fileSource = entry.source.removePrefix("@system-memory\n")
+                                .replace("\n", "\n${stringResource(R.string.detail_source_backup)}: ")
+                            val sourceValue = when {
+                                entry.source == "@system-memory" -> memorySource
+                                entry.source.startsWith("@system-memory\n") -> "$memorySource\n$fileSource"
+                                else -> fileSource
+                            }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 SmallTitle(text = stringResource(R.string.detail_source), insideMargin = PaddingValues(top = 10.dp, bottom = 4.dp))
                                 SmallTitle(text = stringResource(R.string.same_source_count, sourceCounts[entry.source] ?: 0),

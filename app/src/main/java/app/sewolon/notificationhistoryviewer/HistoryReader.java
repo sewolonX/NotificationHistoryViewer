@@ -152,6 +152,29 @@ public final class HistoryReader {
         public int iconType = -1, iconResourceId = 0;
         public String pkg="", title="", text="", channelName="", channelId="", conversationId="", iconPackage="", iconUri="", source="";
         public byte[] iconData;
+        public boolean matchesFile(Entry file) {
+            return time == file.time && pkg.equals(file.pkg)
+                    && (title.equals(file.title) || title.isBlank() || file.title.isBlank())
+                    && (text.equals(file.text) || text.isBlank() || file.text.isBlank());
+        }
+        public Entry mergeMissingFrom(Entry file) {
+            Entry copy = new Entry();
+            copy.time = time;
+            copy.userId = userId >= 0 ? userId : file.userId;
+            copy.iconType = iconType >= 0 ? iconType : file.iconType;
+            copy.iconResourceId = iconResourceId != 0 ? iconResourceId : file.iconResourceId;
+            copy.pkg = pkg;
+            copy.title = title.isBlank() ? file.title : title;
+            copy.text = text.isBlank() ? file.text : text;
+            copy.channelName = channelName.isBlank() ? file.channelName : channelName;
+            copy.channelId = channelId.isBlank() ? file.channelId : channelId;
+            copy.conversationId = conversationId.isBlank() ? file.conversationId : conversationId;
+            copy.iconPackage = iconPackage.isBlank() ? file.iconPackage : iconPackage;
+            copy.iconUri = iconUri.isBlank() ? file.iconUri : iconUri;
+            copy.iconData = iconData != null ? iconData : file.iconData;
+            copy.source = source.equals("@system-memory") ? source + "\n" + file.source : source;
+            return copy;
+        }
     }
     static class Field { int number, wire, start, length; long value; byte[] data; }
     static class Reader {
