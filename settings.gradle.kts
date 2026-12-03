@@ -25,6 +25,11 @@ plugins {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        maven("https://dl.google.com/dl/android/maven2") {
+            content {
+                includeGroupByRegex("androidx\\.core.*")
+            }
+        }
         mavenLocal {
             content {
                 includeGroup("com.android.tools.lint")

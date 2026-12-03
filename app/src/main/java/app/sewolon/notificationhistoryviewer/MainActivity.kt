@@ -110,19 +110,22 @@ import top.yukonga.miuix.kmp.basic.ListPopupColumn
 import top.yukonga.miuix.kmp.basic.PopupPositionProvider
 import top.yukonga.miuix.kmp.basic.DropdownImpl
 import top.yukonga.miuix.kmp.basic.DropdownItem
-import top.yukonga.miuix.kmp.icon.basic.ArrowUpDown
+import top.yukonga.miuix.kmp.icon.symbol.CallOutMenu
 import top.yukonga.miuix.kmp.overlay.OverlayListPopup
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.basic.Search
-import top.yukonga.miuix.kmp.icon.basic.SearchCleanup
-import top.yukonga.miuix.kmp.icon.basic.Close
-import top.yukonga.miuix.kmp.icon.extended.Refresh
-import top.yukonga.miuix.kmp.icon.extended.ExpandMore
-import top.yukonga.miuix.kmp.icon.extended.ExpandLess
-import top.yukonga.miuix.kmp.icon.extended.Back
+import top.yukonga.miuix.kmp.icon.symbol.Search
+import top.yukonga.miuix.kmp.icon.symbol.SearchBoxClear
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Refresh
+import top.yukonga.miuix.kmp.icon.symbol.ExpandMore1
+import top.yukonga.miuix.kmp.icon.symbol.ExpandLess
+import top.yukonga.miuix.kmp.icon.symbol.Back
+import top.yukonga.miuix.kmp.symbol.Symbol
+import top.yukonga.miuix.kmp.symbol.SymbolWeights
+import top.yukonga.miuix.kmp.squircle.LocalSquircleEnabled
 import top.yukonga.miuix.kmp.blur.BlendColorEntry
 import top.yukonga.miuix.kmp.blur.BlurColors
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
@@ -180,14 +183,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             val controller = remember { ThemeController(ColorSchemeMode.System) }
             MiuixTheme(controller = controller) {
-                val dark = isSystemInDarkTheme()
-                SideEffect {
-                    WindowCompat.getInsetsController(window, window.decorView).apply {
-                        isAppearanceLightStatusBars = !dark
-                        isAppearanceLightNavigationBars = !dark
+                CompositionLocalProvider(LocalSquircleEnabled provides true) {
+                    val dark = isSystemInDarkTheme()
+                    SideEffect {
+                        WindowCompat.getInsetsController(window, window.decorView).apply {
+                            isAppearanceLightStatusBars = !dark
+                            isAppearanceLightNavigationBars = !dark
+                        }
                     }
+                    Screen()
                 }
-                Screen()
             }
         }
         refresh(showPullIndicator = true)
@@ -726,9 +731,10 @@ class MainActivity : ComponentActivity() {
                                         )
                                         SmallTitle(text = groupTimeRange(group.entries), insideMargin = PaddingValues(0.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Icon(
-                                            imageVector = if (expanded) MiuixIcons.ExpandLess else MiuixIcons.ExpandMore,
+                                        Symbol(
+                                            symbol = if (expanded) MiuixIcons.Symbol.ExpandLess else MiuixIcons.Symbol.ExpandMore1,
                                             contentDescription = stringResource(if (expanded) R.string.collapse else R.string.expand),
+                                            tint = MiuixTheme.colorScheme.onBackground,
                                             modifier = Modifier.size(24.dp).graphicsLayer { rotationZ = rotation }
                                         )
                                     }
@@ -805,7 +811,8 @@ class MainActivity : ComponentActivity() {
                                 scrollBehavior.state.heightOffset = 0f
                                 scrollBehavior.state.contentOffset = 0f
                             } }) {
-                                Icon(imageVector = MiuixIcons.Back, contentDescription = stringResource(R.string.back_to_top),
+                                Symbol(symbol = MiuixIcons.Symbol.Back, contentDescription = stringResource(R.string.back_to_top),
+                                    tint = MiuixTheme.colorScheme.onBackground,
                                     modifier = Modifier.size(24.dp).graphicsLayer { rotationZ = 90f })
                             }
                         }
@@ -822,7 +829,8 @@ class MainActivity : ComponentActivity() {
                                     orbitingDotSize = 3.dp
                                 )
                             } else {
-                                Icon(imageVector = MiuixIcons.Refresh, contentDescription = stringResource(R.string.refresh), modifier = Modifier.size(24.dp))
+                                Symbol(symbol = MiuixIcons.Symbol.Refresh, contentDescription = stringResource(R.string.refresh),
+                                    tint = MiuixTheme.colorScheme.onBackground, modifier = Modifier.size(24.dp))
                             }
                         }
                     },
@@ -865,8 +873,8 @@ class MainActivity : ComponentActivity() {
                                     label = "",
                                     modifier = Modifier.semantics { contentDescription = searchDescription },
                                     leadingIcon = {
-                                        Icon(
-                                            imageVector = MiuixIcons.Basic.Search,
+                                        Symbol(
+                                            symbol = MiuixIcons.Symbol.Search,
                                             contentDescription = searchDescription,
                                             tint = MiuixTheme.colorScheme.onSurfaceContainerHigh,
                                             modifier = Modifier.padding(
@@ -884,8 +892,8 @@ class MainActivity : ComponentActivity() {
                                                 ),
                                                 contentAlignment = Alignment.CenterStart
                                             ) {
-                                                Icon(
-                                                    imageVector = MiuixIcons.Basic.SearchCleanup,
+                                                Symbol(
+                                                    symbol = MiuixIcons.Symbol.SearchBoxClear,
                                                     contentDescription = clearSearchDescription,
                                                     tint = MiuixTheme.colorScheme.onSurfaceContainerHighest,
                                                     modifier = Modifier.clip(CircleShape).clickable(
@@ -927,10 +935,14 @@ class MainActivity : ComponentActivity() {
                                 }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Text(stringResource(R.string.search_scope), style = MiuixTheme.textStyles.subtitle,
                                         color = MiuixTheme.colorScheme.onBackgroundVariant)
-                                    Spacer(Modifier.width(8.dp))
-                                    Icon(imageVector = MiuixIcons.Basic.ArrowUpDown, contentDescription = stringResource(R.string.search_scope),
+                                    Spacer(Modifier.width(4.dp))
+                                    Symbol(symbol = MiuixIcons.Symbol.CallOutMenu, contentDescription = stringResource(R.string.search_scope),
+                                        weight = SymbolWeights.Normal,
                                         tint = MiuixTheme.colorScheme.onSurfaceVariantActions,
-                                        modifier = Modifier.size(10.dp, 16.dp))
+                                        modifier = Modifier.size(18.dp).offset(x = 3.dp).graphicsLayer {
+                                            scaleX = 1.6f
+                                            scaleY = 1.6f
+                                        })
                                 }
                                 OverlayListPopup(show = scopeOpen,
                                     alignment = PopupPositionProvider.Align.End,
@@ -989,8 +1001,8 @@ class MainActivity : ComponentActivity() {
             startAction = {
                 val dismissState = LocalDismissState.current
                 IconButton(onClick = { clickFeedback(); dismissState?.invoke() ?: run { sheetOpen = false } }) {
-                    Icon(
-                        imageVector = MiuixIcons.Basic.Close,
+                    Symbol(
+                        symbol = MiuixIcons.Symbol.Close1,
                         contentDescription = stringResource(R.string.close),
                         tint = MiuixTheme.colorScheme.onSurface
                     )
